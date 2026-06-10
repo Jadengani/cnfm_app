@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import '../config/constants.dart';
-import '../models/room.dart';
+import '../models/app_models.dart';
 import '../services/api_service.dart';
 
 class RoomManagementScreen extends StatefulWidget {
@@ -102,7 +102,7 @@ class _RoomManagementScreenState extends State<RoomManagementScreen> {
     );
 
     if (confirmed == true && mounted) {
-      final res = await ApiService.deleteRoom(roomId: room.id);
+      final res = await ApiService.deleteRoom(roomId: room.id!);
       if (!mounted) return;
 
       if (res['success'] == true) {

@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import '../config/constants.dart';
 import '../services/api_service.dart';
+import '../services/app_state_service.dart';
 
 class UpdatePortScreen extends StatefulWidget {
   final String qrData;
   final String unitName;
-  final int equipmentId;
+  final dynamic equipmentId;
 
   const UpdatePortScreen({
     super.key,
@@ -19,190 +21,241 @@ class UpdatePortScreen extends StatefulWidget {
 }
 
 class _UpdatePortScreenState extends State<UpdatePortScreen> {
-  int _qty = 1;
-  int _ports = 1;
-  bool _isSubmitting = false;
-  bool _isLoading = true;
+  final _formKey = GlobalKey<FormState>();
+  final _qtyCtrl = TextEditingController(text: '1');
+  final _portCountCtrl = TextEditingController(text: '0');
+
+  int _numberOfPorts = 0;
+  List<TextEditingController> _portNameControllers = [];
+  List<TextEditingController> _portDescControllers = [];
+  bool _submitting = false;
 
   @override
   void initState() {
     super.initState();
-    _fetchCurrentValues();
+    _fetchExistingData();
   }
 
-  Future<void> _fetchCurrentValues() async {
+  Future<void> _fetchExistingData() async {
+    if (widget.equipmentId == null) return;
     try {
-      // Fetch the history to get the current quantity and port count
-      final logs = await ApiService.getInventoryLog(equipmentId: widget.equipmentId);
-      if (!mounted) return;
+      final invSnap = await FirebaseFirestore.instance
+          .collection('inventory_logs')
+          .where('equipment_id', isEqualTo: widget.equipmentId.toString())
+          .get();
 
-      // Find the most recent actual scan
-      final recentScans = logs.where((l) => l.status == 'scanned').toList();
-      if (recentScans.isNotEmpty) {
-        final latest = recentScans.first;
+      if (invSnap.docs.isNotEmpty && mounted) {
+        final docs = invSnap.docs.toList();
+        if (docs.length > 1) {
+          docs.sort((a, b) {
+            final t1 = (a.data()['logged_at'] as Timestamp?)?.toDate() ?? DateTime(2000);
+            final t2 = (b.data()['logged_at'] as Timestamp?)?.toDate() ?? DateTime(2000);
+            return t2.compareTo(t1);
+          });
+        }
+        final latestData = docs.first.data();
         setState(() {
-          _qty = latest.quantity > 0 ? latest.quantity : 1;
-          _ports = latest.portCount > 0 ? latest.portCount : 1;
+          _qtyCtrl.text = (latestData['quantity'] ?? 0).toString();
+          _portCountCtrl.text = (latestData['port_count'] ?? 0).toString();
+          _updatePortFields(_portCountCtrl.text);
+
+          if (latestData['ports_data'] != null) {
+            final portsList = List<Map<String, dynamic>>.from(latestData['ports_data']);
+            for (int i = 0; i < portsList.length && i < _portNameControllers.length; i++) {
+              _portNameControllers[i].text = portsList[i]['name'] ?? 'Port ${i + 1}';
+              _portDescControllers[i].text = portsList[i]['description'] ?? '';
+            }
+          }
         });
       }
-    } catch (e) {
-      // Default to 1 if fetch fails
-    } finally {
-      if (mounted) {
-        setState(() => _isLoading = false);
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    _qtyCtrl.dispose();
+    _portCountCtrl.dispose();
+    for (var c in _portNameControllers) { c.dispose(); }
+    for (var c in _portDescControllers) { c.dispose(); }
+    super.dispose();
+  }
+
+  void _updatePortFields(String value) {
+    setState(() {
+      _numberOfPorts = int.tryParse(value) ?? 0;
+      if (_numberOfPorts > 100) _numberOfPorts = 100;
+
+      while (_portNameControllers.length < _numberOfPorts) {
+        int current = _portNameControllers.length + 1;
+        _portNameControllers.add(TextEditingController(text: 'Port $current'));
+        _portDescControllers.add(TextEditingController());
       }
-    }
+
+      // Intentionally avoiding removing/disposing controllers here so accidental backspaces don't delete typed text.
+    });
+  }
+
+  void _addSinglePort() {
+    setState(() {
+      _numberOfPorts++;
+      _portCountCtrl.text = _numberOfPorts.toString();
+      _portNameControllers.add(TextEditingController(text: 'Port $_numberOfPorts'));
+      _portDescControllers.add(TextEditingController());
+    });
+  }
+
+  void _removePort(int index) {
+    setState(() {
+      _portNameControllers[index].dispose();
+      _portDescControllers[index].dispose();
+      _portNameControllers.removeAt(index);
+      _portDescControllers.removeAt(index);
+      _numberOfPorts--;
+      _portCountCtrl.text = _numberOfPorts.toString();
+    });
   }
 
   Future<void> _submit() async {
-    setState(() => _isSubmitting = true);
-    
-    try {
-      // Submitting the scan using the existing ApiService method
-      final res = await ApiService.postScan(
-        qrData: widget.qrData,
-        quantity: _qty,
-        portCount: _ports,
-        loggedBy: 'mobile',
-      );
-      
-      if (!mounted) return;
-      
-      if (res['success'] == true) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Quantity & Ports updated successfully!'),
-            backgroundColor: Color(kColorSuccess),
-          ),
-        );
-        // Pop the screen and return true to indicate success to the scanner
-        Navigator.of(context).pop(true); 
-      } else {
-        setState(() => _isSubmitting = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(res['error']?.toString() ?? 'Update failed.'),
-            backgroundColor: const Color(kColorError),
-          ),
-        );
-      }
-    } catch (e) {
-      setState(() => _isSubmitting = false);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Error: $e'),
-            backgroundColor: const Color(kColorError),
-          ),
-        );
+    if (!_formKey.currentState!.validate()) return;
+
+    setState(() => _submitting = true);
+
+    int quantity = int.tryParse(_qtyCtrl.text.trim()) ?? 0;
+    int portCount = _numberOfPorts;
+
+    List<Map<String, dynamic>> portsData = [];
+    for (int i = 0; i < portCount; i++) {
+      if (i < _portNameControllers.length) {
+        portsData.add({
+          'name': _portNameControllers[i].text.trim(),
+          'description': _portDescControllers[i].text.trim(),
+        });
       }
     }
-  }
 
-  Widget _buildCounter({
-    required String title,
-    required String subtitle,
-    required int value,
-    required VoidCallback onDec,
-    required VoidCallback onInc,
-  }) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(kColorSurface),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(kColorBorder)),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: const TextStyle(color: Color(kColorText), fontSize: 16, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 4),
-                Text(subtitle, style: const TextStyle(color: Color(kColorText2), fontSize: 13)),
-              ],
-            ),
-          ),
-          IconButton(
-            icon: const Icon(Icons.remove_circle_outline, size: 32, color: Color(kColorText2)),
-            onPressed: onDec,
-          ),
-          SizedBox(
-            width: 48,
-            child: Text(
-              value.toString(),
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Color(kColorText), fontSize: 24, fontWeight: FontWeight.bold),
-            ),
-          ),
-          IconButton(
-            icon: const Icon(Icons.add_circle_outline, size: 32, color: Color(kColorAccent)),
-            onPressed: onInc,
-          ),
-        ],
-      ),
+    final res = await ApiService.postScan(
+      qrData: widget.qrData,
+      quantity: quantity,
+      portCount: portCount,
+      portsData: portsData,
     );
+
+    if (!mounted) return;
+    setState(() => _submitting = false);
+
+    if (res['success'] == true) {
+      AppStateService().notifyEquipmentUpdated();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Update successful'), backgroundColor: Color(kColorSuccess)),
+      );
+      Navigator.pop(context);
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Error: ${res['error']}'), backgroundColor: const Color(kColorError)),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: const Color(kColorBg),
-      appBar: AppBar(
-        title: const Text('Update Quantity & Port'),
-      ),
-      body: _isLoading 
-        ? const Center(child: CircularProgressIndicator())
-        : Padding(
-        padding: const EdgeInsets.all(20.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Updating: ${widget.unitName}',
-              style: const TextStyle(color: Color(kColorAccent), fontSize: 18, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'Adjust the current quantity and port count for this equipment.',
-              style: TextStyle(color: Color(kColorText2), fontSize: 14),
-            ),
-            const SizedBox(height: 32),
-            
-            _buildCounter(
-              title: 'Quantity',
-              subtitle: 'Number of units logged',
-              value: _qty,
-              onDec: () => setState(() { if (_qty > 0) _qty--; }),
-              onInc: () => setState(() => _qty++),
-            ),
-            const SizedBox(height: 16),
-            _buildCounter(
-              title: 'Port Count',
-              subtitle: 'Active / configured ports',
-              value: _ports,
-              onDec: () => setState(() { if (_ports > 0) _ports--; }),
-              onInc: () => setState(() => _ports++),
-            ),
-            
-            const Spacer(),
-            SizedBox(
-              width: double.infinity,
-              height: 50,
-              child: ElevatedButton(
-                onPressed: _isSubmitting ? null : _submit,
-                style: ElevatedButton.styleFrom(
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                ),
-                child: _isSubmitting
-                    ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                    : const Text('Submit Update', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+      appBar: AppBar(title: Text('Update ${widget.unitName}')),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Form(
+          key: _formKey,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: TextFormField(
+                      controller: _qtyCtrl,
+                      keyboardType: TextInputType.number,
+                      style: const TextStyle(color: Color(kColorText)),
+                      decoration: const InputDecoration(labelText: 'Quantity'),
+                      validator: (v) => v == null || v.isEmpty ? 'Required' : null,
+                    ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: TextFormField(
+                      controller: _portCountCtrl,
+                      keyboardType: TextInputType.number,
+                      style: const TextStyle(color: Color(kColorText)),
+                      decoration: const InputDecoration(labelText: 'Number of Ports'),
+                      onChanged: _updatePortFields,
+                      validator: (v) => v == null || v.isEmpty ? 'Required' : null,
+                    ),
+                  ),
+                ],
               ),
-            ),
-            const SizedBox(height: 20),
-          ],
+              const SizedBox(height: 24),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Port Configurations', style: TextStyle(color: Color(kColorText), fontWeight: FontWeight.bold, fontSize: 16)),
+                  TextButton.icon(
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('Add Port'),
+                    onPressed: _addSinglePort,
+                    style: TextButton.styleFrom(foregroundColor: const Color(kColorAccent)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (_numberOfPorts > 0)
+                ...List.generate(_numberOfPorts, (index) => Card(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text('Port ${index + 1}', style: const TextStyle(color: Color(kColorText), fontWeight: FontWeight.bold)),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline, color: Color(kColorError), size: 20),
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(),
+                                onPressed: () => _removePort(index),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          TextFormField(
+                            controller: _portNameControllers[index],
+                            style: const TextStyle(color: Color(kColorText)),
+                            decoration: const InputDecoration(labelText: 'Port Name', hintText: 'e.g. eth0'),
+                          ),
+                          const SizedBox(height: 12),
+                          TextFormField(
+                            controller: _portDescControllers[index],
+                            style: const TextStyle(color: Color(kColorText)),
+                            decoration: const InputDecoration(labelText: 'Description', hintText: 'Where is it connected?'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 32),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  icon: _submitting
+                      ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                      : const Icon(Icons.save),
+                  label: Text(_submitting ? 'Saving...' : 'Save Updates'),
+                  onPressed: _submitting ? null : _submit,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

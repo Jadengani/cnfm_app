@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "665078805194",
+    "project_id": "cfnm-app-2026-dd3c9",
+    "storage_bucket": "cfnm-app-2026-dd3c9.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:665078805194:android:5a93e476ea8ebdb8157a33",
+        "android_client_info": {
+          "package_name": "com.example.cfnm_app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCteV6oeS1xu1fFXaYs3FywDx3VEywNT34"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

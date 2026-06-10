@@ -1,19 +1,35 @@
 import 'package:flutter/material.dart';
+import 'dart:async';
+import 'package:firebase_core/firebase_core.dart';
+import 'firebase_options.dart';
 import 'config/constants.dart';
 import 'screens/dashboard_screen.dart';
-import 'screens/equipment_hub_screen.dart';
 import 'screens/scanner_screen.dart';
 import 'screens/inventory_log_screen.dart';
-import 'screens/activity_log_screen.dart';
 import 'screens/rack_map_screen.dart';
 import 'screens/register_equipment_screen.dart';
+import 'screens/login_screen.dart';
+import 'screens/settings_screen.dart';
 import 'services/app_state_service.dart';
+import 'services/api_service.dart';
+import 'app_drawer.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  
-  // Load any data saved from previous app sessions
+
+  // These async operations must complete before the app can run.
+  // This will cause a brief white screen on startup, which is the trade-off
+  // for not having an in-app loading screen.
+  await Firebase.initializeApp(
+    options: DefaultFirebaseOptions.currentPlatform,
+  );
   await AppStateService().loadPersistedData();
+
+  // Restore user session if "Remember Me" was checked
+  if (AppStateService().savedUsername != null) {
+    ApiService.currentUser = AppStateService().savedUsername!;
+    ApiService.isAdmin = AppStateService().savedIsAdmin;
+  }
 
   runApp(const CfnmApp());
 }
@@ -24,7 +40,7 @@ class CfnmApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'CFNM',
+      title: 'CNFM',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,
@@ -44,15 +60,20 @@ class CfnmApp extends StatelessWidget {
           elevation: 0,
           scrolledUnderElevation: 0,
           surfaceTintColor: Colors.transparent,
-          titleTextStyle: TextStyle(fontSize: 18, fontWeight: FontWeight.w600, color: Color(kColorText)),
+          titleTextStyle: TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+            color: Color(kColorText),
+          ),
         ),
         cardTheme: CardThemeData(
           color: const Color(kColorSurface),
-          surfaceTintColor: Colors.transparent,
           margin: const EdgeInsets.symmetric(vertical: 6, horizontal: 12),
+          elevation: 4,
+          shadowColor: Colors.black.withOpacity(0.4),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
-            side: const BorderSide(color: Color(kColorBorder)),
+            side: BorderSide(color: const Color(kColorBorder).withOpacity(0.5)),
           ),
         ),
         dividerColor: const Color(kColorBorder),
@@ -83,28 +104,33 @@ class CfnmApp extends StatelessWidget {
           height: 70,
           backgroundColor: const Color(kColorSurface),
           indicatorColor: const Color(kColorAccent).withOpacity(0.2),
-          iconTheme: WidgetStateProperty.resolveWith((states) {
+          iconTheme: WidgetStateProperty.resolveWith<IconThemeData?>((Set<WidgetState> states) {
             if (states.contains(WidgetState.selected)) {
               return const IconThemeData(color: Color(kColorAccent), size: 26);
             }
             return const IconThemeData(color: Color(kColorText2));
           }),
-          labelTextStyle: WidgetStateProperty.resolveWith((states) {
+          labelTextStyle: WidgetStateProperty.resolveWith<TextStyle?>((Set<WidgetState> states) {
             if (states.contains(WidgetState.selected)) {
-              return const TextStyle(color: Color(kColorAccent), fontSize: 12, fontWeight: FontWeight.bold);
+              return const TextStyle(
+                color: Color(kColorAccent),
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+              );
             }
             return const TextStyle(color: Color(kColorText2), fontSize: 11);
           }),
         ),
         useMaterial3: true,
       ),
-      home: const MainShell(),
+      home: AppStateService().savedUsername != null ? const MainShell() : const LoginScreen(),
     );
   }
 }
 
 class MainShell extends StatefulWidget {
-  const MainShell({super.key});
+  final AppScreen? initialScreen;
+  const MainShell({super.key, this.initialScreen});
 
   @override
   State<MainShell> createState() => _MainShellState();
@@ -112,68 +138,87 @@ class MainShell extends StatefulWidget {
 
 class _MainShellState extends State<MainShell> {
   int _idx = 0;
-  late final PageController _pageController;
-  final _registerScreenKey = GlobalKey<RegisterEquipmentScreenState>();
+  StreamSubscription? _navSubscription;
 
-  late final List<Widget> _screens = [
-    const DashboardScreen(),
-    const EquipmentHubScreen(),
-    const ScannerScreen(),
-    const InventoryLogScreen(),
-    const ActivityLogScreen(),
-    const RackMapScreen(),
-    RegisterEquipmentScreen(key: _registerScreenKey),
-  ];
+  // Map AppScreen enum to an index for our lists.
+  static const Map<AppScreen, int> _screenIndexMap = {
+    AppScreen.dashboard: 0,
+    AppScreen.scanner: 1,
+    AppScreen.settings: 2,
+    AppScreen.inventoryLog: 3,
+    AppScreen.registerEquipment: 4,
+    AppScreen.rackMap: 5,
+  };
 
   @override
   void initState() {
     super.initState();
-    _pageController = PageController(initialPage: _idx);
+    // If an initial screen is passed (e.g., from the drawer), set the active index.
+    if (widget.initialScreen != null) {
+      _idx = _screenIndexMap[widget.initialScreen] ?? 0;
+    }
+
+    // Listen for navigation requests from the AppDrawer
+    _navSubscription = AppStateService().mainShellNavigationStream.listen((screen) {
+      final index = _screenIndexMap[screen];
+      if (index != null && index != _idx) {
+        setState(() {
+          _idx = index;
+        });
+      }
+    });
   }
 
   @override
   void dispose() {
-    _pageController.dispose();
+    // Clean up the stream subscription
+    _navSubscription?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    // Determine which bottom nav item is selected. If the current screen is not
+    // one of the three main bottom bar items, default to selecting 'Dashboard'.
+    final int bottomNavIndex = (_idx >= 0 && _idx <= 2) ? _idx : 0;
+
     return Scaffold(
+      // The MainShell's Scaffold only provides the body and the bottom navigation bar.
+      // The AppBar and Drawer are provided by the individual screen widgets inside the body.
       resizeToAvoidBottomInset: false,
-      body: Padding(
-        padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
-        child: MediaQuery.removeViewInsets(
-          context: context,
-          removeBottom: true,
-          child: PageView(
-            controller: _pageController,
-            onPageChanged: (i) {
-              // If we are navigating away from the Register screen, reset it.
-              if (_idx == 6 && i != 6) {
-                _registerScreenKey.currentState?.resetScreen();
-              }
-              setState(() => _idx = i);
-            },
-            children: _screens,
-          ),
-        ),
+      body: IndexedStack(
+        index: _idx,
+        children: [
+          const DashboardScreen(),
+          _idx == 1 ? const ScannerScreen() : const SizedBox(),
+          const SettingsScreen(),
+          const InventoryLogScreen(),
+          const RegisterEquipmentScreen(),
+          const RackMapScreen(),
+        ],
       ),
       bottomNavigationBar: NavigationBar(
-        labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
-        selectedIndex: _idx,
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+        selectedIndex: bottomNavIndex,
         onDestinationSelected: (i) {
-          _pageController.animateToPage(i,
-              duration: const Duration(milliseconds: 400), curve: Curves.easeInOut);
+          setState(() => _idx = i);
         },
         destinations: const [
-          NavigationDestination(icon: Icon(Icons.dashboard_outlined),       selectedIcon: Icon(Icons.dashboard),         label: 'Dashboard'),
-          NavigationDestination(icon: Icon(Icons.inventory_2_outlined),     selectedIcon: Icon(Icons.inventory_2),       label: 'Equipment'),
-          NavigationDestination(icon: Icon(Icons.qr_code_scanner_outlined), selectedIcon: Icon(Icons.qr_code_scanner),  label: 'Scanner'),
-          NavigationDestination(icon: Icon(Icons.list_alt_outlined),        selectedIcon: Icon(Icons.list_alt),          label: 'Inventory'),
-          NavigationDestination(icon: Icon(Icons.history_outlined),         selectedIcon: Icon(Icons.history),           label: 'Activity'),
-          NavigationDestination(icon: Icon(Icons.dns_outlined),             selectedIcon: Icon(Icons.dns),               label: 'Rack\u00A0Map'),
-          NavigationDestination(icon: Icon(Icons.add_box_outlined),         selectedIcon: Icon(Icons.add_box),           label: 'Register'),
+          NavigationDestination(
+            icon: Icon(Icons.dashboard_outlined),
+            selectedIcon: Icon(Icons.dashboard),
+            label: 'Dashboard',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.qr_code_scanner_outlined),
+            selectedIcon: Icon(Icons.qr_code_scanner),
+            label: 'Scanner',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.settings_outlined),
+            selectedIcon: Icon(Icons.settings),
+            label: 'Settings',
+          ),
         ],
       ),
     );

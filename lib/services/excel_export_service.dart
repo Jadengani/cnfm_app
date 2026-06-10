@@ -1,21 +1,26 @@
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:cfnm_app/database/database.dart';
-import 'package:drift/drift.dart';
 import 'package:excel/excel.dart';
 import 'package:intl/intl.dart';
 import 'package:file_saver/file_saver.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
-import '../models/inventory_log.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import '../models/app_models.dart';
+import '../services/firestore_service.dart';
 
+/// A service dedicated to generating, styling, and saving Excel (.xlsx) files.
+/// It handles both full-database raw backups and highly stylized, filtered reports.
 class ExcelExportService {
-  final AppDatabase db;
+  final FirestoreService _db = FirestoreService();
 
-  ExcelExportService(this.db);
+  ExcelExportService();
 
+  // --- FULL DATABASE BACKUP ---
   /// Exports all database tables to an Excel file and shares it.
+  /// This acts as a complete backup tool, generating an Excel workbook with
+  /// four separate sheets: Equipment, Activity Logs, Inventory Logs, and Rooms.
   Future<void> exportData({
     String? dateFrom, 
     String? dateTo, 
@@ -71,10 +76,13 @@ class ExcelExportService {
     }
   }
 
+  // --- STYLIZED REPORT EXPORT ---
   /// Exports a specific list of [InventoryLog] items to Excel.
-  /// This is useful for exporting filtered views from the UI.
+  /// Used by the Inventory Log Screen to generate a professional, print-ready 
+  /// report grouped by Room and Cabinet, complete with colored status badges.
   static Future<Uint8List?> createInventoryLogExcel(
     List<InventoryLog> logs, {
+    Map<String, List<Map<String, dynamic>>>? equipmentPorts,
     DateTime? fromDate,
     DateTime? toDate,
     String? roomName,
@@ -153,7 +161,7 @@ class ExcelExportService {
 
     // --- 3. Group Data & Pre-calculate Column Widths ---
     final headers = [
-      'Unit Name', 'Brand', 'Quantity', 'Ports', 'Status', 'Date'
+      'Unit Name', 'Manufacturer', 'Quantity', 'Ports', 'Port Connections', 'Status', 'Date'
     ];
     List<int> columnWidths = headers.map((h) => h.length).toList();
 
@@ -164,17 +172,29 @@ class ExcelExportService {
       logsByRoom.putIfAbsent(key, () => []).add(log);
 
       // While we're here, check column widths
-      final values = [log.unitName, log.brand, log.quantity.toString(), log.portCount.toString(), log.status, log.loggedAt];
+      String portConnections = '';
+      if (equipmentPorts != null && log.equipmentId != null) {
+        final ports = equipmentPorts[log.equipmentId] ?? [];
+        if (ports.isNotEmpty) {
+          portConnections = ports.map((p) => '${p['name'] ?? 'Port'}: ${p['description'] ?? 'No description'}').join('\n');
+        }
+      }
+
+      final values = [log.unitName ?? '', log.manufacturer ?? '', log.quantity.toString(), log.portCount.toString(), portConnections, log.status ?? '', log.loggedAt?.toString() ?? ''];
       for (int i = 0; i < values.length; i++) {
-        final valStr = values[i].toString();
-        if (valStr.length > columnWidths[i]) {
-          columnWidths[i] = valStr.length;
+        final lines = values[i].toString().split('\n');
+        for (final line in lines) {
+          if (line.length > columnWidths[i]) {
+            columnWidths[i] = line.length;
+          }
         }
       }
     }
     final sortedRooms = logsByRoom.keys.toList()..sort();
 
     // --- 4. Populate Data Rows (Grouped) ---
+    // Iterates through every room, and then every cabinet in that room,
+    // inserting section headers to clearly separate physical locations.
     int rowIndex = 6;
     for (final roomName in sortedRooms) {
       // Add Room Header
@@ -216,16 +236,16 @@ class ExcelExportService {
 
         // Add Data Rows for this cabinet
         for (final log in cabinetLogs) {
-          final isScan = log.status == 'scanned' || log.status == 'add';
-          final qtyVal = isScan ? IntCellValue(log.quantity) : TextCellValue('-');
-          final portVal = isScan ? IntCellValue(log.portCount) : TextCellValue('-');
+          final statusStr = log.status ?? 'scanned';
+          final qtyVal = IntCellValue(log.quantity);
+          final portVal = IntCellValue(log.portCount);
           
-          String statusLabel = log.status.toUpperCase();
+          String statusLabel = statusStr.toUpperCase();
           String statusColorHex;
           
-          switch (log.status) {
+          switch (statusStr) {
             case 'add': statusLabel = 'REGISTERED'; statusColorHex = '#FF3FB950'; break;
-            case 'update': case 'rename': statusLabel = 'UPDATED'; statusColorHex = '#FF8957E5'; break;
+            case 'update': case 'updated': case 'rename': statusLabel = 'UPDATED'; statusColorHex = '#FF8957E5'; break;
             case 'delete': statusLabel = 'DELETED'; statusColorHex = '#FFF85149'; break;
             case 'restore': statusLabel = 'RESTORED'; statusColorHex = '#FF3FB950'; break;
             case 'scanned': statusLabel = 'SCANNED'; statusColorHex = '#FF388BFD'; break;
@@ -233,24 +253,34 @@ class ExcelExportService {
           }
 
           final isAlternate = rowIndex % 2 == 1;
-          final isDeleted = log.status == 'delete';
-          final isSuccess = log.status == 'add' || log.status == 'restore';
+          final isDeleted = statusStr == 'delete';
+          final isSuccess = statusStr == 'add' || statusStr == 'restore';
           final baseBgColor = isDeleted ? '#FFFFEBE9' : (isSuccess ? '#FFE6FFED' : (isAlternate ? '#FFF6F8FA' : '#FFFFFFFF'));
 
           final cellStyle = CellStyle(backgroundColorHex: ExcelColor.fromHexString(baseBgColor), leftBorder: thinBorder, rightBorder: thinBorder, topBorder: thinBorder, bottomBorder: thinBorder, verticalAlign: VerticalAlign.Center);
           final rowCenterStyle = CellStyle(backgroundColorHex: ExcelColor.fromHexString(baseBgColor), horizontalAlign: HorizontalAlign.Center, verticalAlign: VerticalAlign.Center, leftBorder: thinBorder, rightBorder: thinBorder, topBorder: thinBorder, bottomBorder: thinBorder);
+          final portConnStyle = CellStyle(backgroundColorHex: ExcelColor.fromHexString(baseBgColor), leftBorder: thinBorder, rightBorder: thinBorder, topBorder: thinBorder, bottomBorder: thinBorder, verticalAlign: VerticalAlign.Center, textWrapping: TextWrapping.WrapText);
           final statusStyle = CellStyle(fontColorHex: ExcelColor.fromHexString(statusColorHex), bold: true, backgroundColorHex: ExcelColor.fromHexString(baseBgColor), horizontalAlign: HorizontalAlign.Center, verticalAlign: VerticalAlign.Center, leftBorder: thinBorder, rightBorder: thinBorder, topBorder: thinBorder, bottomBorder: thinBorder);
 
-          String dateStr = log.loggedAt;
+          String dateStr = '';
           try {
-            dateStr = DateFormat('MM/dd/yyyy').format(DateTime.parse(log.loggedAt).toLocal());
+            if (log.loggedAt != null) dateStr = DateFormat('MM/dd/yyyy').format(log.loggedAt!.toLocal());
           } catch (_) {}
 
+          String portConnections = '';
+          if (equipmentPorts != null && log.equipmentId != null) {
+            final ports = equipmentPorts[log.equipmentId] ?? [];
+            if (ports.isNotEmpty) {
+              portConnections = ports.map((p) => '${p['name'] ?? 'Port'}: ${p['description'] ?? 'No description'}').join('\n');
+            }
+          }
+
           final cells = [
-            TextCellValue(log.unitName),
-            TextCellValue(log.brand),
+            TextCellValue(log.unitName ?? ''),
+            TextCellValue(log.manufacturer ?? ''),
             qtyVal,
             portVal,
+            TextCellValue(portConnections),
             TextCellValue(statusLabel),
             TextCellValue(dateStr),
           ];
@@ -258,10 +288,12 @@ class ExcelExportService {
           for (int i = 0; i < cells.length; i++) {
             var cell = sheet.cell(CellIndex.indexByColumnRow(columnIndex: i, rowIndex: rowIndex));
             cell.value = cells[i];
-            if (i == 4) {
+            if (i == 5) {
               cell.cellStyle = statusStyle;
             } else if (i == 2 || i == 3) {
               cell.cellStyle = rowCenterStyle;
+            } else if (i == 4) {
+              cell.cellStyle = portConnStyle;
             } else {
               cell.cellStyle = cellStyle;
             }
@@ -285,25 +317,36 @@ class ExcelExportService {
     return Uint8List.fromList(fileBytes);
   }
 
+  // --- RAW DATA EXPORT HELPERS ---
+  // These methods fetch raw data directly from Firestore and format it into flat rows.
   Future<void> _exportEquipment(Excel excel, {String? roomName}) async {
-    var query = db.select(db.equipmentTable);
-    if (roomName != null && roomName.isNotEmpty) {
-      query.where((t) => t.room.equals(roomName));
+    final allEquipment = await _db.getAllEquipment();
+    final data = roomName != null && roomName.isNotEmpty
+        ? allEquipment.where((e) => e.room == roomName).toList()
+        : allEquipment;
+
+    final eqSnap = await FirebaseFirestore.instance.collection('equipment').get();
+    final portsMap = <String, String>{};
+    for (final doc in eqSnap.docs) {
+      final d = doc.data();
+      if (d['ports_data'] != null) {
+        final pList = List<Map<String, dynamic>>.from(d['ports_data']);
+        portsMap[doc.id] = pList.map((p) => '${p['name'] ?? 'Port'}: ${p['description'] ?? 'No description'}').join('\n');
+      }
     }
-    final data = await query.get();
 
     final headers = [
-      'ID', 'Unit Name', 'Brand', 'Room', 'Cabinet', 'Description',
-      'Active', 'Created At', 'Updated At'
+      'ID', 'Unit Name', 'Manufacturer', 'Room', 'Cabinet', 'Description',
+      'Port Connections', 'Active', 'Created At'
     ];
 
     final rows = data.map((item) {
-      return [
-        item.id, item.unitName, item.brand,
+      return <dynamic>[
+        item.id, item.unitName, item.manufacturer,
         item.room, item.cabinet, item.description ?? '',
-        item.isActive, 
-        item.createdAt != null ? DateFormat('MM/dd/yyyy h:mm a').format(item.createdAt!.toLocal()) : '',
-        item.updatedAt != null ? DateFormat('MM/dd/yyyy h:mm a').format(item.updatedAt!.toLocal()) : ''
+        portsMap[item.id?.toString()] ?? '',
+        item.isActive ? 1 : 0, 
+        item.createdAt?.toString() ?? '',
       ];
     }).toList();
 
@@ -312,29 +355,28 @@ class ExcelExportService {
       sheetName: 'Equipment', 
       headers: headers, 
       data: rows,
-      isDeleted: (row) => row[6] == 0, // Column index 6 is 'Active'
+      isDeleted: (row) => row[7] == 0, // Column index 7 is 'Active'
     );
   }
 
   Future<void> _exportActivityLogs(Excel excel, {String? dateFrom, String? dateTo, String? roomName}) async {
-    final data = await db.getFilteredActivityLogs(
+    final data = await _db.getActivityLogs(
       dateFrom: dateFrom,
       dateTo: dateTo,
       roomName: roomName,
     );
 
     final headers = [
-      'ID', 'Equipment ID', 'Action', 'Unit Name', 'Brand', 'Room',
+      'ID', 'Equipment ID', 'Action', 'Unit Name', 'Manufacturer', 'Room',
       'Cabinet', 'Details', 'Performed By', 'Performed At'
     ];
 
-    final rows = data.map((row) {
-      final item = row.log;
-      return [
+    final rows = data.map((item) {
+      return <dynamic>[
         item.id, item.equipmentId, item.actionType, 
-        item.unitName ?? '', item.brand ?? '', item.room ?? '',
+        item.unitName ?? '', item.manufacturer ?? '', item.room ?? '',
         item.cabinet ?? '', item.details ?? '', item.performedBy ?? '',
-        item.performedAt != null ? DateFormat('MM/dd/yyyy h:mm a').format(item.performedAt!.toLocal()) : ''
+        item.performedAt?.toString() ?? ''
       ];
     }).toList();
 
@@ -349,25 +391,34 @@ class ExcelExportService {
   }
 
   Future<void> _exportInventoryLogs(Excel excel, {String? dateFrom, String? dateTo, String? roomName}) async {
-    final data = await db.getInventoryLog(
+    final data = await _db.getInventoryLogs(
       dateFrom: dateFrom,
       dateTo: dateTo,
       roomName: roomName,
     );
 
+    final eqSnap = await FirebaseFirestore.instance.collection('equipment').get();
+    final portsMap = <String, String>{};
+    for (final doc in eqSnap.docs) {
+      final d = doc.data();
+      if (d['ports_data'] != null) {
+        final pList = List<Map<String, dynamic>>.from(d['ports_data']);
+        portsMap[doc.id] = pList.map((p) => '${p['name'] ?? 'Port'}: ${p['description'] ?? 'No description'}').join('\n');
+      }
+    }
+
     final headers = [
-      'ID', 'Equipment ID', 'Unit Name', 'Brand', 'Quantity', 'Room ID',
-      'Rack Slot', 'Port Count', 'Notes', 'Logged By', 'Logged At'
+      'ID', 'Equipment ID', 'Unit Name', 'Manufacturer', 'Quantity', 'Room ID',
+      'Rack Slot', 'Port Count', 'Port Connections', 'Logged By', 'Logged At'
     ];
 
-    final rows = data.map((row) {
-      final item = row.log;
-      return [
+    final rows = data.map((item) {
+      return <dynamic>[
         item.id, item.equipmentId, item.unitName ?? '',
-        item.brand ?? '', item.quantity, item.roomId,
-        item.rackSlot ?? '', item.portCount, item.notes ?? '',
+        item.manufacturer ?? '', item.quantity, item.roomId,
+        item.rackSlot ?? '', item.portCount, portsMap[item.equipmentId?.toString()] ?? '',
         item.loggedBy ?? '',
-        item.loggedAt != null ? DateFormat('MM/dd/yyyy h:mm a').format(item.loggedAt!.toLocal()) : ''
+        item.loggedAt?.toString() ?? ''
       ];
     }).toList();
 
@@ -375,18 +426,17 @@ class ExcelExportService {
   }
 
   Future<void> _exportRooms(Excel excel, {String? roomName}) async {
-    var query = db.select(db.roomTable);
-    if (roomName != null && roomName.isNotEmpty) {
-      query.where((t) => t.name.equals(roomName));
-    }
-    final data = await query.get();
+    final allRooms = await _db.getAllRooms();
+    final data = roomName != null && roomName.isNotEmpty
+        ? allRooms.where((r) => r.name == roomName).toList()
+        : allRooms;
 
     final headers = [
       'ID', 'Name', 'Floor', 'Description', 'Slots', 'Occupied'
     ];
 
     final rows = data.map((item) {
-      return [
+      return <dynamic>[
         item.id, item.name, item.floor,
         item.description ?? '', item.slotCount, item.occupiedSlots
       ];
@@ -395,6 +445,10 @@ class ExcelExportService {
     _buildStyledSheet(excel, sheetName: 'Rooms', headers: headers, data: rows);
   }
 
+  // --- SHARED STYLING HELPER ---
+  // A highly reusable method to build a clean, standardized data table.
+  // It applies headers, borders, auto-sizing, alternating row colors (zebra striping),
+  // and custom highlights for deleted/successful operations based on conditions.
   void _buildStyledSheet(
     Excel excel, {
     required String sheetName,
@@ -474,8 +528,11 @@ class ExcelExportService {
       for (int j = 0; j < rowData.length; j++) {
         final value = rowData[j];
         final valueStr = value?.toString() ?? '';
-        if (valueStr.length > columnWidths[j]) {
-          columnWidths[j] = valueStr.length;
+        final lines = valueStr.split('\n');
+        for (final line in lines) {
+          if (line.length > columnWidths[j]) {
+            columnWidths[j] = line.length;
+          }
         }
 
         CellValue cellValue;
@@ -489,7 +546,7 @@ class ExcelExportService {
           currentStyle = getCellStyle(HorizontalAlign.Right, null);
         } else {
           cellValue = TextCellValue(valueStr);
-          if (valueStr.length > 60) {
+          if (valueStr.length > 60 || valueStr.contains('\n')) {
             currentStyle = getCellStyle(HorizontalAlign.Left, TextWrapping.WrapText);
             if (columnWidths[j] > 60) columnWidths[j] = 60; // Limit column width
           } else {
